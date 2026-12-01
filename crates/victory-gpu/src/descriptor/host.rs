@@ -12630,7 +12630,45 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<WordsHash>>,
+}
+
+/// Hashes a record's three words in three rounds: `AddressHash::write` goes a
+/// byte at a time, thirteen chained multiplies for a `[u32; 3]`, and
+/// `HashMap::get` on these keys was 1.8% of the translators' running time
+/// (about 5.7 ms of 321 a frame, profile of 2026-12-01). The map is only
+/// looked up, inserted into and cleared, never iterated, so the order its
+/// hash gives is not seen.
+#[derive(Default)]
+struct WordsHash(u64);
+
+impl WordsHash {
+    fn mix(&mut self, n: u64) {
+        let h = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+impl std::hash::Hasher for WordsHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.mix(u64::from(u32::from_le_bytes(word)));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.mix(u64::from(n));
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.mix(n as u64);
+    }
 }
 
 impl ListViews {
