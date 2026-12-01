@@ -1,8 +1,16 @@
 name: Build victory.exe
 
 # Started by hand from the Actions tab (or `gh workflow run build-exe.yml`).
-# Builds the same binary as the README's `cargo build --release --locked -p victory`
-# and uploads it as the workflow artifact `victory-exe`.
+# Builds two programs in parallel and uploads each as a workflow artifact:
+#
+#   victory-exe   target\release\victory.exe, the plain build the README
+#                 describes (`cargo build --release --locked -p victory`).
+#   victory-diag  target\diag\victory.exe and victory.pdb, the development
+#                 build (`cargo build --profile diag -p victory --features
+#                 diagnostics`): same code generation as release, plus the
+#                 frame timeline (VICTORY_TIMELINE) and the stack sampler
+#                 (VICTORY_PROFILE=1), which names functions by the .pdb
+#                 beside the program. Keep both files together.
 
 on:
   workflow_dispatch:
@@ -15,8 +23,26 @@ env:
 
 jobs:
   build:
+    name: build (${{ matrix.name }})
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            args: --release
+            dir: release
+            artifact: victory-exe
+            files: |
+              target/release/victory.exe
+          - name: diag
+            args: --profile diag --features diagnostics
+            dir: diag
+            artifact: victory-diag
+            files: |
+              target/diag/victory.exe
+              target/diag/victory.pdb
     steps:
       # Full history and tags: build.rs names the build from `git describe`.
       - uses: actions/checkout@v5
@@ -25,13 +51,15 @@ jobs:
       # Installs the toolchain pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Build victory.exe
-        run: cargo build --release --locked -p victory
-      - name: Show the file
-        run: Get-Item target\release\victory.exe | Format-List Name, Length, LastWriteTime
+        with:
+          key: ${{ matrix.name }}
+      - name: Build victory.exe (${{ matrix.name }})
+        run: cargo build --locked -p victory ${{ matrix.args }}
+      - name: Show the files
+        run: Get-ChildItem target\${{ matrix.dir }}\victory.* -Include victory.exe, victory.pdb | Format-Table Name, Length, LastWriteTime
       - uses: actions/upload-artifact@v4
         with:
-          name: victory-exe
-          path: target/release/victory.exe
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
           if-no-files-found: error
           retention-days: 14
