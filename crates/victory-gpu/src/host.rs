@@ -7922,6 +7922,17 @@ fn late_line(frames: f64) {
                 t[3] / 1000.0,
             );
         }
+        // What `shadow::carded_over` did: before it, every title buffer copy sent up
+        // made an `Arc` of all the copies in the card's memory (about 4,800) and kept
+        // the few that met its range.
+        let scan = [0, 1].map(|i| crate::shadow::CARDED_SCAN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if scan[0] > 0.0 {
+            tracing::info!(
+                "copies in the card's memory looked at to send title buffer copies up, per frame: {:.0} entries, {:.1} of them met the range",
+                scan[0],
+                scan[1],
+            );
+        }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(

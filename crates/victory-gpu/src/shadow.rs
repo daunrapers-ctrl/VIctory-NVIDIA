@@ -477,7 +477,7 @@ fn release_idle_mirrors() {
         return;
     }
     let carded: Vec<Arc<Shadow>> =
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
     for shadow in carded {
         shadow.release_mirror(frame);
     }
@@ -1122,8 +1122,18 @@ pub(crate) fn copy_line(budget: u64) -> u64 {
     card_copy_line(budget, if card_room_kept_on() { 97 } else { 80 }, crate::resource::room_line(budget))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with the span of title memory it
+/// holds (`start`, `end`; both are fixed when the copy is made) beside its
+/// `Weak`, so that a look for the copies over a range ([`carded_over`]) turns
+/// into an `Arc` only those that meet it. With about 4,800 copies and 17
+/// buffer copies sent a frame, upgrading all of them each time was the
+/// `carded_copies` + `flush_copy` share of the submitting thread's profile
+/// (2026-12-01, diagnostics run, about 5,100 of 188,000 samples).
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+/// Since the last frame line: entries of [`CARDED`] looked at by
+/// [`carded_over`], and those that met the range and were upgraded.
+pub(crate) static CARDED_SCAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -1151,9 +1161,9 @@ fn carded(shadow: &Arc<Shadow>) {
     // [`no_mirror`]: a new copy no shader wrote yet keeps no mirror.
     shadow.start_mirrorless();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    carded.push((shadow.start as usize, (shadow.start + shadow.len) as usize, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -1178,7 +1188,7 @@ pub(crate) fn card_stats() -> [u64; 11] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
@@ -2125,7 +2135,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    for shadow in carded_over(dst, dst.saturating_add(len)) {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -2418,7 +2428,8 @@ pub(crate) fn page_report(frame: u64) {
 /// resident for the card, so taking them out of the working set frees
 /// nothing.
 pub(crate) fn idle_cpu_mirrors(idle_ms: u64, idle_frames: u64, out: &mut Vec<(usize, usize)>) {
-    let copies: Vec<std::sync::Weak<Shadow>> = CARDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let copies: Vec<std::sync::Weak<Shadow>> =
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, _, weak)| weak.clone()).collect();
     for weak in copies {
         let Some(shadow) = weak.upgrade() else { continue };
         let Some(card) = &shadow.card else { continue };
@@ -2442,7 +2453,22 @@ pub(crate) fn idle_cpu_mirrors(idle_ms: u64, idle_frames: u64, out: &mut Vec<(us
 }
 
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect()
+}
+
+/// [`carded_copies`] whose span meets `[from, to)`. A copy's span is fixed
+/// when it is made, so the answer is the same set as filtering all of them
+/// afterwards, without making an `Arc` of the many that lie elsewhere.
+pub(crate) fn carded_over(from: usize, to: usize) -> Vec<Arc<Shadow>> {
+    let list = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    let found: Vec<Arc<Shadow>> = list
+        .iter()
+        .filter(|&&(start, end, _)| start < to && from < end)
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect();
+    CARDED_SCAN[0].fetch_add(list.len() as u64, Ordering::Relaxed);
+    CARDED_SCAN[1].fetch_add(found.len() as u64, Ordering::Relaxed);
+    found
 }
 
 /// Ranges in order, those that overlap or touch as one.
