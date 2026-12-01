@@ -1043,6 +1043,7 @@ fn memory_now(video: Option<[u64; 4]>) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let [budget, used, _, shared] = video.unwrap_or_default();
+    crate::perf::memory((c.PagefileUsage as u64) >> 20, used >> 20, budget >> 20);
     let breakdown = if std::env::var_os("VICTORY_CARD_BREAKDOWN").is_some() {
         format!("; {}", crate::resource::breakdown())
     } else {
@@ -1519,10 +1520,11 @@ fn card_clock_line(frames: f64, ms: f64) {
     gaps::report();
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| take(&CARD_CLOCK_US[i], &CARD_CLOCK_TAKEN[i]) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    crate::perf::put(crate::perf::CARD_BUSY, busy);
     tracing::info!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
+         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms"
     );
 }
 
@@ -1618,6 +1620,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
     // What failed first, then what was going on and the device-removed data.
     tracing::error!("{text}");
+    crate::perf::finish();
     if removed {
         log_removal_context();
     }
@@ -14802,6 +14805,7 @@ fn submit_split_line(frames: f64) {
     if all + after <= 0.0 {
         return;
     }
+    crate::perf::parts(&ms, after);
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
@@ -18035,6 +18039,7 @@ impl Meter {
         }
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
+        crate::perf::intervals(&self.intervals);
         frame_times_line(&mut self.intervals);
         {
             // The placement ledger, every 5 seconds (see docs/memory-separation.md).
@@ -18111,6 +18116,7 @@ impl Meter {
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        crate::perf::second(frames, elapsed.as_secs_f64(), draws);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

@@ -499,6 +499,8 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    #[cfg(windows)]
+    crate::perf::TRANSLATE_THREADS.store(threads as u64, Relaxed);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
@@ -548,6 +550,11 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    #[cfg(windows)]
+    {
+        crate::perf::put(crate::perf::TR_MS, s[1] / 1000.0);
+        crate::perf::put(crate::perf::TR_CALLS, s[0]);
+    }
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); repeated state calls left out {:.0}",
         s[0],

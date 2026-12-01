@@ -1151,6 +1151,11 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    #[cfg(windows)]
+    {
+        crate::perf::put(crate::perf::BUSY, ms(BUSY));
+        crate::perf::put(crate::perf::WAIT, ms(ROOM) + ms(AT_PRESENT));
+    }
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \

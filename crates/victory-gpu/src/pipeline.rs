@@ -1350,6 +1350,9 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// run used, `library::finish`).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    // The run's `perf-run:` line, once, before the cache is saved (which can take a while).
+    #[cfg(windows)]
+    crate::perf::finish();
     refused::summary(true);
     library::finish();
 }

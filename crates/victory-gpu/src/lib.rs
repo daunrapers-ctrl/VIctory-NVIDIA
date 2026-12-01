@@ -36,6 +36,8 @@ mod clobber;
 #[cfg(windows)]
 mod chain;
 #[cfg(windows)]
+mod perf;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
