@@ -11656,6 +11656,114 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+/// What [`lookup_buffer`] did, for the translators' line ([`find_line`]): asks,
+/// those answered by [`FOUND`] (the exact ask again), those answered by a
+/// remembered span ([`find_spans`]), walks of the map, and walks that took the
+/// write lock to make a copy. Counted per thread and handed over by the
+/// translators once a list chunk ([`flush_find_counts`]); the other threads'
+/// asks stay with them.
+static FIND_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+thread_local! {
+    static FIND_MINE: [std::cell::Cell<u64>; 5] = const { [const { std::cell::Cell::new(0) }; 5] };
+}
+
+fn tally(i: usize) {
+    FIND_MINE.with(|mine| mine[i].set(mine[i].get() + 1));
+}
+
+/// Hands this thread's counts of [`lookup_buffer`] over.
+pub(crate) fn flush_find_counts() {
+    FIND_MINE.with(|mine| {
+        for (i, count) in mine.iter().enumerate() {
+            FIND_COUNTS[i].fetch_add(count.replace(0), Ordering::Relaxed);
+        }
+    });
+}
+
+/// With [`quick_find`]'s numbers: how often a draw's buffer is found without
+/// walking the map. In the profile of 2026-12-01 `find_buffer` was still
+/// 4% of the translators' running time (about 13 ms of their 321 ms a frame)
+/// with the per-thread answers kept.
+pub(crate) fn find_line(frames: f64) {
+    let n: Vec<f64> = FIND_COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if n[0] > 0.0 {
+        tracing::info!(
+            "title buffer lookups per frame on the translators (VICTORY_QUICK_FIND, VICTORY_FIND_SPANS={}): {:.0} asked, {:.0} answered by the exact ask kept, {:.0} by a kept span, {:.0} walked the map ({:.0}% of the asks), {:.1} took the write lock",
+            if find_spans() { "on" } else { "off" },
+            n[0],
+            n[1],
+            n[2],
+            n[3],
+            100.0 * n[3] / n[0],
+            n[4],
+        );
+    }
+}
+
+/// `VICTORY_FIND_SPANS=1` (off by default): a thread also remembers, for each
+/// buffer it found, the stretch of addresses whose lookups must find the same
+/// buffer, and answers any ask inside the buffer from it, not only the exact
+/// (address, bytes) of [`FOUND`].
+///
+/// Why it is the same answer: [`find_buffer`] walks the keys from `(address,
+/// MAX)` down and returns the first whose end reaches the ask's end. Let `k`
+/// be the buffer it returned for an ask and `hi` the start of the next key
+/// after `k`. For an ask at `a` with `k.start <= a < hi` there is no key in
+/// `(k, (a, MAX)]`, so the walk meets `k` first; `k.end >= end` is the only
+/// condition left, and the walk's lowest start (`end - max_size`) is at or
+/// below `k.start` because a buffer is never longer than `max_size`. The
+/// answer holds while [`BUFFERS_CHANGED`] stays: the map, its largest size and
+/// each entry's end and copy change only under [`buffers`], which counts.
+fn find_spans() -> bool {
+    crate::asked_for!("VICTORY_FIND_SPANS")
+}
+
+/// Spans a thread keeps.
+const SPANS_MOST: usize = 32;
+
+/// A kept span: its first address, the first past it (the next key's start),
+/// the buffer's end, the count of changes it was answered at, and the copy.
+type Span = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
+
+thread_local! {
+    static SPANS: std::cell::RefCell<(Vec<Span>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+/// What this thread remembers of the buffer around `address`, if nothing changed since.
+fn span_found(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let shadow = SPANS.with(|s| {
+        s.borrow()
+            .0
+            .iter()
+            .find(|(lo, hi, to, at, _)| *at == changed && *lo <= address && address < *hi && end <= *to)
+            .and_then(|(.., weak)| weak.upgrade())
+    })?;
+    // As in [`found`]: not handed out if the map changed meanwhile.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+/// Remembers a span answered while `changed` was the count.
+fn remember_span(lo: u64, hi: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    if hi <= lo {
+        return;
+    }
+    SPANS.with(|s| {
+        let (spans, next) = &mut *s.borrow_mut();
+        let span = (lo, hi, end, changed, Arc::downgrade(shadow));
+        if let Some(at) = spans.iter().position(|x| x.0 == lo && x.2 == end) {
+            spans[at] = span;
+        } else if spans.len() < SPANS_MOST {
+            spans.push(span);
+        } else {
+            spans[*next % SPANS_MOST] = span;
+            *next += 1;
+        }
+    });
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -11983,20 +12091,35 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
+    tally(0);
     if quick && let Some(shadow) = found(address, len) {
+        tally(1);
         return BufferHit::Found(Some(shadow));
     }
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
     };
+    let spans = quick && find_spans();
+    if spans && let Some(shadow) = span_found(address, end) {
+        tally(2);
+        return BufferHit::Found(Some(shadow));
+    }
+    tally(3);
     {
+        use std::ops::Bound::{Excluded, Unbounded};
         let state = buffers_read();
-        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
+        let key = find_buffer(&state.map, state.max_size(), address, end);
+        match key.and_then(|k| state.map.get(&k).map(|entry| (k, entry))) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            Some((k, Entry { shadow: Some(shadow), end: to, .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                    remember(address, len, changed, shadow);
+                    if spans {
+                        let hi = state.map.range((Excluded(k), Unbounded)).next().map_or(u64::MAX, |(next, _)| next.0);
+                        remember_span(k.0, hi, *to, changed, shadow);
+                    }
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
@@ -12006,6 +12129,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             }
         }
     }
+    tally(4);
     let mut state = buffers();
     let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
         return BufferHit::Miss;

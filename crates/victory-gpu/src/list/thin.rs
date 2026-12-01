@@ -400,6 +400,8 @@ impl Recording {
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         span.end();
+        #[cfg(windows)]
+        crate::shadow::flush_find_counts();
         let us = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
@@ -568,6 +570,8 @@ pub(crate) fn line(frames: f64) {
         in_order(),
         REPEATS.swap(0, Relaxed) as f64 / frames
     );
+    #[cfg(windows)]
+    crate::shadow::find_line(frames);
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
         repeat::line(frames);
