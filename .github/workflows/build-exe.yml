@@ -1,0 +1,37 @@
+name: Build victory.exe
+
+# Started by hand from the Actions tab (or `gh workflow run build-exe.yml`).
+# Builds the same binary as the README's `cargo build --release --locked -p victory`
+# and uploads it as the workflow artifact `victory-exe`.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      # Full history and tags: build.rs names the build from `git describe`.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build victory.exe
+        run: cargo build --release --locked -p victory
+      - name: Show the file
+        run: Get-Item target\release\victory.exe | Format-List Name, Length, LastWriteTime
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-exe
+          path: target/release/victory.exe
+          if-no-files-found: error
+          retention-days: 14
