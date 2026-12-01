@@ -186,7 +186,11 @@ pub(crate) mod stat {
     pub(crate) const BY_TITLE: usize = 19;
     pub(crate) const BY_UNKNOWN: usize = 20;
     pub(crate) const PAIRABLE_US: usize = 21;
-    pub(crate) const N: usize = 22;
+    /// A published submission reached the sender with a number not above the
+    /// one sent before it (the sender's tripwire; always 0 when the line's
+    /// ordering holds).
+    pub(crate) const OUT_OF_ORDER: usize = 22;
+    pub(crate) const N: usize = 23;
 }
 
 pub(crate) static STATS: [AtomicU64; stat::N] = [const { AtomicU64::new(0) }; stat::N];
@@ -240,6 +244,12 @@ pub(crate) fn maybe_line() {
         s[stat::WAITED_SENT_US] / 1000.0,
         s[stat::BEFORES_LATE],
     );
+    if s[stat::OUT_OF_ORDER] > 0.0 {
+        tracing::warn!(
+            "submission split: {:.2} a frame reached the sender out of order (the first are logged as they happen)",
+            s[stat::OUT_OF_ORDER]
+        );
+    }
     if check() {
         tracing::info!(
             "split check per frame (VICTORY_SPLIT_CHECK=1): {:.1} published submissions checked; mismatches: sends {:.2}, CPU sides \

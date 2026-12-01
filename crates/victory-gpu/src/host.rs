@@ -6235,6 +6235,10 @@ fn sender() {
         return;
     };
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // The number of the submission sent last: they are published in the
+        // title's order under the submission lock and must arrive in it
+        // (`split2::stat::OUT_OF_ORDER` says if they ever do not).
+        let mut sent_last: Option<u64> = None;
         loop {
             let handoff = {
                 let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -6245,6 +6249,15 @@ fn sender() {
                     sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            if let Some(last) = sent_last
+                && handoff.number <= last
+            {
+                let number = handoff.number;
+                split2::mismatch(split2::stat::OUT_OF_ORDER, || {
+                    format!("the sender took submission {number} after {last}: published out of order")
+                });
+            }
+            sent_last = Some(handoff.number);
             host.send_published(*handoff);
             SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
             SENDS_MOVED.notify_all();
