@@ -1,7 +1,7 @@
 name: Build victory.exe
 
 # Started by hand from the Actions tab (or `gh workflow run build-exe.yml`).
-# Builds two programs in parallel and uploads each as a workflow artifact:
+# Builds one selected profile and uploads it as a workflow artifact:
 #
 #   victory-exe   target\release\victory.exe, the plain build the README
 #                 describes (`cargo build --release --locked -p victory`).
@@ -14,6 +14,14 @@ name: Build victory.exe
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Build profile
+        type: choice
+        default: release
+        options:
+          - release
+          - diag
 
 permissions:
   contents: read
@@ -23,26 +31,11 @@ env:
 
 jobs:
   build:
-    name: build (${{ matrix.name }})
+    name: build (${{ inputs.profile || 'release' }})
     runs-on: windows-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: release
-            args: --release
-            dir: release
-            artifact: victory-exe
-            files: |
-              target/release/victory.exe
-          - name: diag
-            args: --profile diag --features diagnostics
-            dir: diag
-            artifact: victory-diag
-            files: |
-              target/diag/victory.exe
-              target/diag/victory.pdb
+    env:
+      BUILD_PROFILE: ${{ inputs.profile || 'release' }}
     steps:
       # Full history and tags: build.rs names the build from `git describe`.
       - uses: actions/checkout@v5
@@ -52,14 +45,18 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
-      - name: Build victory.exe (${{ matrix.name }})
-        run: cargo build --locked -p victory ${{ matrix.args }}
+          key: ${{ inputs.profile || 'release' }}
+      - name: Build victory.exe
+        run: |
+          $buildArgs = if ($env:BUILD_PROFILE -eq 'diag') { @('--profile', 'diag', '--features', 'diagnostics') } else { @('--release') }
+          cargo build --locked -p victory @buildArgs
       - name: Show the files
-        run: Get-ChildItem target\${{ matrix.dir }}\victory.* -Include victory.exe, victory.pdb | Format-Table Name, Length, LastWriteTime
+        run: Get-ChildItem "target\$env:BUILD_PROFILE\victory.*" -Include victory.exe, victory.pdb | Format-Table Name, Length, LastWriteTime
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.files }}
+          name: ${{ inputs.profile == 'diag' && 'victory-diag' || 'victory-exe' }}
+          path: |
+            target/${{ inputs.profile || 'release' }}/victory.exe
+            ${{ inputs.profile == 'diag' && 'target/diag/victory.pdb' || '' }}
           if-no-files-found: error
           retention-days: 14
