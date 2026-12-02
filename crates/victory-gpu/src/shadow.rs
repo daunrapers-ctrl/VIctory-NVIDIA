@@ -4179,10 +4179,11 @@ struct SlotGuard<'a> {
 }
 
 impl SlotGuard<'_> {
-    fn finish_inner(&mut self) -> bool {
+    fn finish_inner<const TIMED: bool>(&mut self) -> (bool, u64) {
         if self.cleaned {
-            return false;
+            return (false, 0);
         }
+        let mut parked_ns = 0;
         let atomics = &self.workers.scoped[self.slot];
         atomics.rem.store(0, Ordering::Release);
         self.workers.scoped_ready.fetch_and(!(1u32 << self.slot), Ordering::Release);
@@ -4220,7 +4221,9 @@ impl SlotGuard<'_> {
                 if let Some(s) = q.scoped[self.slot].as_mut() {
                     s.waiting = true;
                 }
+                let waiting = TIMED.then(std::time::Instant::now);
                 q = self.workers.idle.wait(q).unwrap_or_else(|e| e.into_inner());
+                parked_ns += elapsed_ns(waiting);
                 if let Some(s) = q.scoped[self.slot].as_mut() {
                     s.waiting = false;
                 }
@@ -4245,19 +4248,131 @@ impl SlotGuard<'_> {
         debug_assert_eq!(atomics.children.load(Ordering::Acquire), 0);
         q.scoped[self.slot] = None;
         self.cleaned = true;
-        panicked
+        (panicked, parked_ns)
     }
 
-    fn finish(mut self) -> bool {
-        self.finish_inner()
+    fn finish<const TIMED: bool>(mut self) -> (bool, u64) {
+        self.finish_inner::<TIMED>()
     }
 }
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         if !self.cleaned {
-            let _ = self.finish_inner();
+            let _ = self.finish_inner::<false>();
         }
+    }
+}
+
+fn elapsed_ns(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |t| t.elapsed().as_nanos() as u64)
+}
+
+/// Wall time on the caller: scheduling, executing its own chunks, and
+/// joining. The join can also execute nested work; parked time is the
+/// subset spent in the condition-variable wait (including reacquiring its lock).
+#[derive(Default)]
+pub(crate) struct WideTiming {
+    setup_ns: u64,
+    owner_ns: u64,
+    join_ns: u64,
+    parked_ns: u64,
+    owner_chunks: usize,
+}
+
+impl WideTiming {
+    fn inline<const TIMED: bool>(started: Option<std::time::Instant>, chunks: usize) -> Self {
+        if TIMED {
+            Self { owner_ns: elapsed_ns(started), owner_chunks: chunks, ..Self::default() }
+        } else {
+            Self::default()
+        }
+    }
+}
+
+/// Refresh timings in a release build, for the regression where copies went
+/// from 27 to 107 ms a frame on 2026-12-02 without a comparable rise in bytes.
+/// Opt-in: there are no extra clocks on the ordinary scoped-worker path.
+pub(crate) fn refresh_trace() -> bool {
+    crate::asked_for!("VICTORY_REFRESH_TRACE")
+}
+
+/// One reduction per batch, not per copy or worker. Nested batches are
+/// reported apart from the front pass: their wall times can overlap it and
+/// one another and must not be added to the front pass's time.
+pub(crate) struct RefreshWork([AtomicU64; 11]);
+
+impl RefreshWork {
+    pub(crate) const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 11])
+    }
+
+    pub(crate) fn record(&self, t: WideTiming, buffers: usize, textures: usize, chunks: usize, bytes: u64) {
+        let counts = [1, buffers as u64, textures as u64, chunks as u64, t.owner_chunks as u64, bytes,
+            t.setup_ns, t.owner_ns, t.join_ns, t.parked_ns];
+        for (total, count) in self.0.iter().zip(counts) {
+            total.fetch_add(count, Ordering::Relaxed);
+        }
+        self.0[10].fetch_max(t.setup_ns + t.owner_ns + t.join_ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn line(&self, pass: &str, frames: f64) {
+        let [batches, buffers, textures, chunks, owner_chunks, bytes, setup, owner, join, parked, peak] =
+            self.0.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        if batches != 0 {
+            let per = |n: u64| n as f64 / frames;
+            tracing::info!(
+                "refresh work ({pass}) per frame: {:.1} batches, {:.0} buffers and {:.0} textures, {:.1} MiB buffer data, {:.0} chunks ({:.0} on caller); setup {:.2} ms, caller {:.2} ms, join {:.2} ms (parked {:.2} ms); longest batch {:.2} ms",
+                per(batches), per(buffers), per(textures), per(bytes) / 1048576.0, per(chunks), per(owner_chunks),
+                per(setup) / 1e6, per(owner) / 1e6, per(join) / 1e6, per(parked) / 1e6, peak as f64 / 1e6,
+            );
+        }
+    }
+}
+
+pub(crate) static NESTED_REFRESH_WORK: RefreshWork = RefreshWork::new();
+
+/// A sampled view inside individual buffer updates, in addition to the
+/// exact batch-level timings. Sampling keeps clocks off most of the copies.
+static REFRESH_SAMPLES: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+fn refresh_sample() -> Option<std::time::Instant> {
+    thread_local! {
+        static NEXT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    if !refresh_trace() {
+        return None;
+    }
+    let n = NEXT.get().wrapping_add(1);
+    NEXT.set(n);
+    // Sample about 1/17 of calls, with a different period from common
+    // powers-of-two chunk sizes.
+    if n < 17 {
+        return None;
+    }
+    NEXT.set(0);
+    Some(std::time::Instant::now())
+}
+
+fn refresh_phase(stage: usize, clock: &mut Option<std::time::Instant>) {
+    if let Some(start) = *clock {
+        let end = std::time::Instant::now();
+        *clock = Some(end);
+        REFRESH_SAMPLES[stage][0].fetch_add(1, Ordering::Relaxed);
+        REFRESH_SAMPLES[stage][1].fetch_add((end - start).as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn refresh_sample_line() {
+    let [watch, lock, plan, copy, unwatched] = REFRESH_SAMPLES.each_ref().map(|stage| {
+        let [n, ns] = stage.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        (n, ns as f64 / n.max(1) as f64 / 1000.0)
+    });
+    if watch.0 + lock.0 + unwatched.0 != 0 {
+        tracing::info!(
+            "refresh samples (mean us, sample count): watch {:.1}/{}; mirror lock {:.1}/{}; dirty pages {:.1}/{}; copy incl. nested work {:.1}/{}; unwatched copy {:.1}/{}",
+            watch.1, watch.0, lock.1, lock.0, plan.1, plan.0, copy.1, copy.0, unwatched.1, unwatched.0,
+        );
     }
 }
 
@@ -4266,13 +4381,22 @@ impl Drop for SlotGuard<'_> {
 /// so nested calls such as [`Shadow::take_all`] still fan out across idle
 /// helpers and their own waiting outer owner; extra passes run inline.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    let _ = wide_each_scoped_inner::<false>(len, grain, f);
+}
+
+pub(crate) fn wide_each_scoped_timed(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) -> WideTiming {
+    wide_each_scoped_inner::<true>(len, grain, f)
+}
+
+fn wide_each_scoped_inner<const TIMED: bool>(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) -> WideTiming {
+    let started = TIMED.then(std::time::Instant::now);
     let grain = grain.max(1);
     if len == 0 {
-        return;
+        return WideTiming::default();
     }
     if len <= grain || wide_threads() == 0 {
         f(0, len);
-        return;
+        return WideTiming::inline::<TIMED>(started, 1);
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
@@ -4323,7 +4447,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             f(lo, hi);
             lo = hi;
         }
-        return;
+        return WideTiming::inline::<TIMED>(started, chunks);
     };
     let slot_guard = SlotGuard {
         workers,
@@ -4341,6 +4465,9 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         workers.idle.notify_all();
     }
     let atomics = &workers.scoped[slot];
+    let owner = TIMED.then(std::time::Instant::now);
+    let setup_ns = started.zip(owner).map_or(0, |(start, end)| (end - start).as_nanos() as u64);
+    let mut owner_chunks = 0;
     {
         let _ancestors = AncestorsGuard::enter(my_ancestors | (1u32 << slot));
         loop {
@@ -4354,10 +4481,17 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
             let chunk_idx = chunks - prev as usize;
             let lo = chunk_idx * grain;
             f(lo, (lo + grain).min(len));
+            if TIMED {
+                owner_chunks += 1;
+            }
         }
     }
-    let panicked = slot_guard.finish();
+    let join = TIMED.then(std::time::Instant::now);
+    let owner_ns = owner.zip(join).map_or(0, |(start, end)| (end - start).as_nanos() as u64);
+    let (panicked, parked_ns) = slot_guard.finish::<TIMED>();
+    let join_ns = elapsed_ns(join);
     assert!(!panicked, "a scoped wide job panicked");
+    WideTiming { setup_ns, owner_ns, join_ns, parked_ns, owner_chunks }
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
@@ -4888,6 +5022,24 @@ mod wide_tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 32);
+        assert_all_scoped_slots_clean();
+    }
+
+    #[test]
+    fn timed_scoped_work_visits_each_chunk_once() {
+        let _guard = SCOPED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let inline = super::wide_each_scoped_timed(1, 1, &|lo, hi| assert_eq!((lo, hi), (0, 1)));
+        assert_eq!((inline.owner_chunks, inline.join_ns, inline.parked_ns), (1, 0, 0));
+
+        let hits: [AtomicUsize; 33] = [const { AtomicUsize::new(0) }; 33];
+        let timed = super::wide_each_scoped_timed(hits.len(), 4, &|lo, hi| {
+            for hit in &hits[lo..hi] {
+                hit.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1));
+        assert!(timed.owner_chunks <= hits.len().div_ceil(4));
+        assert!(timed.parked_ns <= timed.join_ns);
         assert_all_scoped_slots_clean();
     }
 
@@ -9588,8 +9740,11 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
+        let mut sample = refresh_sample();
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let written = crate::watch::writes(from, to, true);
+            refresh_phase(0, &mut sample);
+            if let Some((now, written)) = written {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
@@ -9621,6 +9776,7 @@ impl Shadow {
             let _lock = no_mirror().then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.copy(from, to);
         }
+        refresh_phase(4, &mut sample);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -9725,7 +9881,9 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
+        let mut sample = refresh_sample();
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        refresh_phase(1, &mut sample);
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -9747,6 +9905,7 @@ impl Shadow {
         let stamps = self.copied[from / PAGE - base..=last - base].iter().map(|c| c.load(Ordering::Relaxed));
         if refresh_already_copied(written, stamps, ranged_slots) {
             self.note_ranged(from, to, now);
+            refresh_phase(2, &mut sample);
             return 0;
         }
         // Bytes the memo keeps from being copied in this refresh: of pages
@@ -9829,6 +9988,7 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        refresh_phase(2, &mut sample);
         let mut bytes = if runs.is_empty() {
             0
         } else {
@@ -9844,6 +10004,7 @@ impl Shadow {
         for (a, b) in quiet {
             bytes += self.take_quiet(a, b);
         }
+        refresh_phase(3, &mut sample);
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
         }
@@ -9908,11 +10069,17 @@ impl Shadow {
                 at = next;
             }
         }
-        wide_each_scoped(parts.len(), 1, &|lo, hi| {
+        let copy = |lo, hi| {
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);
             }
-        });
+        };
+        if refresh_trace() {
+            let timing = wide_each_scoped_timed(parts.len(), 1, &copy);
+            NESTED_REFRESH_WORK.record(timing, 1, 0, parts.len(), bytes as u64);
+        } else {
+            wide_each_scoped(parts.len(), 1, &copy);
+        }
         bytes
     }
 

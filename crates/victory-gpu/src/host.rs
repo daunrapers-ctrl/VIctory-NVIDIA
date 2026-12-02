@@ -14694,9 +14694,10 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// Since the last frame-rate line, of the refreshes in front of submissions
 /// ([`refresh_front`]): nanoseconds sifting out those known to copy nothing
 /// (with few, or [`front_sift`]), asking the write watch ahead, and the
-/// threads' copies; the ranges asked ahead; and nanoseconds building the
-/// plan, before any of those refreshes run.
-static FRONT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// threads' copies; and the ranges asked ahead.
+static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FRONT_PLAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRONT_WORK: crate::shadow::RefreshWork = crate::shadow::RefreshWork::new();
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -14820,7 +14821,9 @@ fn submit_split_line(frames: f64) {
         return;
     }
     crate::perf::parts(&ms, after);
-    refresh_split_line(frames);
+    if crate::shadow::refresh_trace() {
+        refresh_split_line(frames);
+    }
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
@@ -14881,23 +14884,26 @@ fn submit_split_line(frames: f64) {
     watch_pipe::log_line(frames);
 }
 
-/// The wall time inside the bulk refresh paths, also in release builds. The
-/// workers may check unchanged ranges and copy dirty ones in the same pass.
+/// Available in release builds via the same switch as the worker timings.
 fn refresh_split_line(frames: f64) {
-    let front = FRONT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
-    let among = AMONG.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
-    if front[4] > 0.0 || front[0] > 0.0 {
+    let planning = FRONT_PLAN_NS.swap(0, Ordering::Relaxed) as f64 / frames;
+    let [filter, ask, update, ranges] = FRONT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    let [among_filter, among_ask, among_update, among_ranges] = AMONG.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if planning + filter + update > 0.0 {
         tracing::info!(
-            "refresh front per frame: {:.2} ms planning, {:.2} ms filtering, {:.2} ms asking the write watch over {:.0} ranges, {:.2} ms in the update pass",
-            front[4] / 1e6, front[0] / 1e6, front[1] / 1e6, front[3], front[2] / 1e6,
+            "refresh front per frame: {:.2} ms planning, {:.2} ms filtering, {:.2} ms asking the write watch over {ranges:.0} ranges, {:.2} ms in the update pass",
+            planning / 1e6, filter / 1e6, ask / 1e6, update / 1e6,
         );
     }
-    if among[0] + among[1] + among[2] > 0.0 {
+    if among_filter + among_ask + among_update > 0.0 {
         tracing::info!(
-            "refresh among steps per frame, large flushes: {:.2} ms filtering separately, {:.2} ms asking the write watch over {:.0} ranges, {:.2} ms in the update pass (includes inline checks)",
-            among[0] / 1e6, among[1] / 1e6, among[3], among[2] / 1e6,
+            "refresh among steps per frame, large flushes: {:.2} ms filtering separately, {:.2} ms asking the write watch over {among_ranges:.0} ranges, {:.2} ms in the update pass (includes inline checks)",
+            among_filter / 1e6, among_ask / 1e6, among_update / 1e6,
         );
     }
+    FRONT_WORK.line("front", frames);
+    crate::shadow::NESTED_REFRESH_WORK.line("nested buffer copies", frames);
+    crate::shadow::refresh_sample_line();
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -14946,6 +14952,9 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    if !crate::shadow::refresh_trace() {
+        refresh_split_line(frames);
+    }
 }
 
 /// Whether the heap pass beside a list's recording is waited for at its
@@ -15055,8 +15064,10 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
-    /// Room for the submission's one asking's ranges.
+    /// Room for the submission's one asking's ranges, and for
+    /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
+    touches: Vec<Touch>,
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
     /// Reusable `(span_idx, from, to)` work list for [`Batch::refresh_front`]
@@ -15243,68 +15254,55 @@ fn promote_one_refresh_preserves_ties_and_all_other_jobs() {
 /// title's bytes of before either.
 #[cfg(test)]
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let (mut at, mut spans, mut given) = (ByCopy::default(), Vec::new(), Vec::new());
-    let mut plan = FrontPlan::new(&mut at, &mut spans, &mut given);
-    for step in steps {
-        plan.push(step);
-    }
-    plan.finish();
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut given: Vec<u32> = Vec::new();
+    front_spans_into(steps, &mut at, &mut spans, &mut given);
     spans
 }
 
-/// Builds the batch as the steps are walked. The submission needs only the
-/// result per copy, not a second buffer holding every refresh and write.
-struct FrontPlan<'a> {
-    at: &'a mut ByCopy<usize>,
-    spans: &'a mut Vec<(usize, usize, usize)>,
-    given: &'a mut Vec<u32>,
-    part: u32,
-    last: usize,
-}
-
-impl<'a> FrontPlan<'a> {
-    fn new(at: &'a mut ByCopy<usize>, spans: &'a mut Vec<(usize, usize, usize)>, given: &'a mut Vec<u32>) -> Self {
-        at.clear();
-        spans.clear();
-        given.clear();
-        Self { at, spans, given, part: 1, last: usize::MAX }
-    }
-
-    fn find(&mut self, copy: usize) -> usize {
-        *self.at.entry(copy).or_insert_with(|| {
-            self.spans.push((copy, usize::MAX, 0));
-            self.given.push(0);
-            self.spans.len() - 1
-        })
-    }
-
-    fn push(&mut self, step: Touch) {
+fn front_spans_into(
+    steps: impl Iterator<Item = Touch>,
+    at: &mut ByCopy<usize>,
+    spans: &mut Vec<(usize, usize, usize)>,
+    given: &mut Vec<u32>,
+) {
+    at.clear();
+    spans.clear();
+    given.clear();
+    let (mut part, mut last) = (1, usize::MAX);
+    for step in steps {
         match step {
             Touch::Refresh(copy, from, to) => {
                 // (Most come several times on end.)
-                let i = if self.spans.get(self.last).is_some_and(|s| s.0 == copy) {
-                    self.last
+                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
+                    last
                 } else {
-                    self.find(copy)
+                    *at.entry(copy).or_insert_with(|| {
+                        spans.push((copy, usize::MAX, 0));
+                        given.push(0);
+                        spans.len() - 1
+                    })
                 };
-                self.last = i;
-                if self.given[i] != self.part {
-                    let span = &mut self.spans[i];
+                last = i;
+                if given[i] != part {
+                    let span = &mut spans[i];
                     (span.1, span.2) = (span.1.min(from), span.2.max(to));
                 }
             }
             Touch::Write(copy) => {
-                let i = self.find(copy);
-                self.given[i] = self.part;
+                let i = *at.entry(copy).or_insert_with(|| {
+                    spans.push((copy, usize::MAX, 0));
+                    given.push(0);
+                    spans.len() - 1
+                });
+                given[i] = part;
             }
-            Touch::Part => self.part += 1,
+            Touch::Part => part += 1,
             Touch::Title | Touch::Nothing => {}
         }
     }
-
-    fn finish(self) {
-        self.spans.retain(|s| s.1 < s.2);
-    }
+    spans.retain(|s| s.1 < s.2);
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -15350,7 +15348,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 
 #[cfg(test)]
 mod written_spans_tests {
-    use super::{ByCopy, FrontPlan, Touch, front_spans, split, written_spans};
+    use super::{Touch, front_spans, split, written_spans};
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
@@ -15377,24 +15375,6 @@ mod written_spans_tests {
             .into_iter(),
         );
         assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-
-    #[test]
-    fn front_plan_preserves_copy_order_and_resets_the_reused_scratch() {
-        use Touch::{Part, Refresh, Write};
-        let (mut at, mut spans, mut given) = (ByCopy::default(), Vec::new(), Vec::new());
-        let mut plan = FrontPlan::new(&mut at, &mut spans, &mut given);
-        for step in [Write(1), Refresh(2, 5, 6), Refresh(1, 10, 20), Part, Refresh(1, 20, 30), Write(2)] {
-            plan.push(step);
-        }
-        plan.finish();
-        assert_eq!(spans, [(1, 20, 30), (2, 5, 6)]);
-
-        let mut plan = FrontPlan::new(&mut at, &mut spans, &mut given);
-        plan.push(Refresh(2, 40, 50));
-        plan.push(Refresh(1, 50, 60));
-        plan.finish();
-        assert_eq!(spans, [(2, 40, 50), (1, 50, 60)]);
     }
 
     #[test]
@@ -15493,6 +15473,7 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
+        self.touches.clear();
         self.front_at.clear();
         self.front_spans.clear();
         self.front_dirty.clear();
@@ -15658,16 +15639,11 @@ impl Batch {
         crate::cores::log::note(crate::cores::log::COPIES, us);
     }
 
-    #[cfg(test)]
-    fn texture_due_range<T>(&mut self, staging: &std::sync::Arc<T>, start: usize, len: usize) -> bool {
-        Self::note_texture(&mut self.textures, staging, start, len)
-    }
-
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed, covering `[start, start + len)`).
-    fn note_texture<T>(textures: &mut ByCopy<(usize, usize)>, staging: &std::sync::Arc<T>, start: usize, len: usize) -> bool {
+    fn texture_due_range<T>(&mut self, staging: &std::sync::Arc<T>, start: usize, len: usize) -> bool {
         let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
-        textures.insert(key, (start, start.saturating_add(len))).is_none()
+        self.textures.insert(key, (start, start.saturating_add(len))).is_none()
     }
 
     #[cfg(test)]
@@ -15677,7 +15653,7 @@ impl Batch {
 
     fn texture_due_staging(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
         let (start, len) = staging.memory();
-        Self::note_texture(&mut self.textures, staging, start, len)
+        self.texture_due_range(staging, start, len)
     }
 
     /// Before a step that writes unknown title memory: pending refreshes are
@@ -15710,27 +15686,26 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
-        let began = std::time::Instant::now();
+        let began = crate::shadow::refresh_trace().then(std::time::Instant::now);
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if self.spans.is_empty() {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        let mut plan = FrontPlan::new(&mut self.front_at, &mut self.front_spans, &mut self.front_given);
+        self.touches.clear();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                plan.push(Touch::Part);
+                self.touches.push(Touch::Part);
             }
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
-                        plan.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => plan.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        let (start, len) = staging.memory();
-                        if Self::note_texture(&mut self.textures, staging, start, len) {
+                        if self.texture_due_staging(staging) {
                             due.push(staging.clone());
                         }
                     }
@@ -15738,8 +15713,15 @@ impl Batch {
                 }
             }
         }
-        plan.finish();
-        FRONT[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        front_spans_into(
+            self.touches.drain(..),
+            &mut self.front_at,
+            &mut self.front_spans,
+            &mut self.front_given,
+        );
+        if let Some(began) = began {
+            FRONT_PLAN_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
     }
 
@@ -15855,7 +15837,8 @@ impl Batch {
         let dirty = &self.front_dirty;
         let spans = &self.spans;
         let span_chunks = dirty.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+        let chunks = due.len() + span_chunks;
+        let update = |lo, hi| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
@@ -15868,17 +15851,26 @@ impl Batch {
                     Self::update(&spans[idx].0, from, to);
                 }
             }
-        });
+        };
+        if crate::shadow::refresh_trace() {
+            // The submission lock serializes the passes that write this
+            // byte counter. Read it instead of adding an atomic per copy.
+            let before_bytes = PREPARING[1].load(Ordering::Relaxed);
+            let timing = crate::shadow::wide_each_scoped_timed(chunks, 1, &update);
+            let bytes = PREPARING[1].load(Ordering::Relaxed).saturating_sub(before_bytes);
+            FRONT_WORK.record(timing, dirty.len(), due.len(), chunks, bytes);
+        } else {
+            crate::shadow::wide_each_scoped(chunks, 1, &update);
+        }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        for (i, was) in [0, 2].into_iter().zip(before) {
-            let summed = PREPARING[i].load(Ordering::Relaxed).saturating_sub(was);
-            PREPARING[i].fetch_sub(summed, Ordering::Relaxed);
-        }
+        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
