@@ -47,9 +47,7 @@ jobs:
         with:
           key: ${{ inputs.profile || 'release' }}
       - name: Build victory.exe
-        run: |
-          $buildArgs = if ($env:BUILD_PROFILE -eq 'diag') { @('--profile', 'diag', '--features', 'diagnostics') } else { @('--release') }
-          cargo build --locked -p victory @buildArgs
+        run: cargo build --locked -p victory ${{ inputs.profile == 'diag' && '--profile diag --features diagnostics' || '--release' }}
       - name: Show the files
         run: Get-ChildItem "target\$env:BUILD_PROFILE\victory.*" -Include victory.exe, victory.pdb | Format-Table Name, Length, LastWriteTime
       - uses: actions/upload-artifact@v4
