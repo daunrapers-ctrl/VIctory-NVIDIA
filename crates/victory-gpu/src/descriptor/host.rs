@@ -5983,6 +5983,9 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             if views.recording != recording {
+                if !views.made.is_empty() {
+                    count_list_view(2);
+                }
                 views.recording = recording;
                 views.made.clear();
             }
@@ -6000,6 +6003,7 @@ impl HostHeap {
                 made.listed
             };
             if let Some(made) = views.made.get(&words) {
+                count_list_view(0);
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
@@ -6025,6 +6029,7 @@ impl HostHeap {
             let entry = ListView { view, at, twin, stride_word, kept, listed };
             let result = emit(&entry, views);
             views.made.insert(words, entry);
+            count_list_view(1);
             Some(result)
         })
     }
@@ -12675,6 +12680,12 @@ impl ListViews {
     const SLOTS: u32 = 8192;
 
     fn new() -> Option<ListViews> {
+        if list_views_carry()
+            && let Some(views) = LIST_VIEW_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            views.set_slots();
+            return Some(views);
+        }
         let host = host()?;
         // SAFETY: plain object creation.
         unsafe {
@@ -12688,8 +12699,22 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            let views = ListViews { recording: 0, heap, step, start, made: Default::default() };
+            views.set_slots();
+            Some(views)
+        }
+    }
+
+    fn set_slots(&self) {
+        LIST_VIEW_SLOTS.with(|range| range.set((self.start, self.start + Self::SLOTS as usize * self.step)));
+    }
+
+    fn recycle(mut self) {
+        self.recording = 0;
+        self.made.clear();
+        let mut spares = LIST_VIEW_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() < 16 {
+            spares.push(self);
         }
     }
 
@@ -12699,11 +12724,97 @@ impl ListViews {
     }
 }
 
+static LIST_VIEW_SPARES: Mutex<Vec<ListViews>> = Mutex::new(Vec::new());
+
+/// A recording's descriptor cache while it has no translator. The recording's
+/// `scheduled` flag and `inner` lock order the hand-off, so only one worker uses
+/// it at a time. CPU-only D3D12 descriptor heaps are free-threaded, and the COM
+/// references in [`ListView::kept`] keep the resources valid across the move.
+pub(crate) struct Carried {
+    views: ListViews,
+    epoch: u64,
+}
+
+impl Carried {
+    pub(crate) fn recycle(self) {
+        self.views.recycle();
+    }
+}
+
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
     /// The CPU addresses of this thread's [`ListViews`] slots ([`beside`]),
     /// kept apart so they can be asked while `LIST_VIEWS` is borrowed.
     static LIST_VIEW_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static LIST_VIEW_MINE: [std::cell::Cell<u64>; 5] = const { [const { std::cell::Cell::new(0) }; 5] };
+}
+
+pub(crate) fn list_views_carry() -> bool {
+    crate::asked_for!("VICTORY_LIST_VIEWS_CARRY")
+}
+
+fn take_list_views() -> Option<ListViews> {
+    LIST_VIEW_SLOTS.with(|range| range.set((0, 0)));
+    LIST_VIEWS.with(|views| views.borrow_mut().take())
+}
+
+/// Installs this recording's cache, returning the shadow epoch at the start
+/// of translation. A worker may still have a TLS cache from a run with carry off.
+pub(crate) fn resume_list_views(carried: Option<Carried>) -> u64 {
+    if let Some(old) = take_list_views() {
+        old.recycle();
+    }
+    let epoch = crate::shadow::changes();
+    if let Some(carried) = carried {
+        if carried.epoch == epoch {
+            carried.views.set_slots();
+            LIST_VIEWS.with(|views| *views.borrow_mut() = Some(carried.views));
+            count_list_view(3);
+        } else {
+            count_list_view(4);
+        }
+    }
+    epoch
+}
+
+/// Parks a cache only if the buffer map stayed the same throughout this run.
+/// Otherwise the spare heap can be reused after clearing all its answers.
+pub(crate) fn park_list_views(since: u64, closed: bool) -> Option<Carried> {
+    let views = take_list_views()?;
+    let epoch = crate::shadow::changes();
+    if closed || views.made.is_empty() {
+        views.recycle();
+    } else if since == epoch {
+        return Some(Carried { views, epoch });
+    } else {
+        count_list_view(4);
+        views.recycle();
+    }
+    None
+}
+
+/// Hits, views made, nonempty caches cleared by a recording change, pieces
+/// resumed with a cache, and caches invalidated by a buffer-map change.
+static LIST_VIEW_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[inline]
+fn count_list_view(i: usize) {
+    LIST_VIEW_MINE.with(|mine| mine[i].set(mine[i].get() + 1));
+}
+
+pub(crate) fn flush_list_view_counts() {
+    LIST_VIEW_MINE.with(|mine| {
+        for (total, count) in LIST_VIEW_COUNTS.iter().zip(mine) {
+            let n = count.replace(0);
+            if n != 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+pub(crate) fn list_views_per_frame(frames: f64) -> [f64; 5] {
+    std::array::from_fn(|i| LIST_VIEW_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames)
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

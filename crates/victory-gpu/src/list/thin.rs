@@ -32,7 +32,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::descriptor::RtvRecord;
+use crate::descriptor::{RtvRecord, host as list_views};
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -165,10 +165,10 @@ impl Front {
         if in_order() >= 2 {
             let live: Vec<Arc<Recording>> = held(&LIVE).iter().filter_map(std::sync::Weak::upgrade).collect();
             for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
-                other.caught_up();
+                other.caught_up(false);
             }
         }
-        recording.caught_up();
+        recording.caught_up(true);
         STATS[5].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         self.here = true;
     }
@@ -303,6 +303,9 @@ struct Inner {
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     query_objects: std::collections::HashMap<usize, crate::query::Reference>,
+    views: Option<list_views::Carried>,
+    /// Shadow epoch at the start of a worker run with carry enabled.
+    view_epoch: Option<u64>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -349,11 +352,27 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        if list_views::list_views_carry() {
+            let mut inner = held(&self.inner);
+            let carried = inner.views.take();
+            inner.view_epoch = Some(list_views::resume_list_views(carried));
+        }
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
+                    if let Some(epoch) = inner.view_epoch.take() {
+                        inner.views = list_views::park_list_views(epoch, inner.closed);
+                        if inner.waiters > 0 {
+                            self.moved.notify_all();
+                        }
+                    } else if let Some(carried) = inner.views.take() {
+                        // A/B may have switched off carry for this run.
+                        carried.recycle();
+                    }
                     inner.scheduled = false;
+                    drop(inner);
+                    list_views::flush_list_view_counts();
                     return;
                 };
                 if inner.back == 0 {
@@ -366,15 +385,21 @@ impl Recording {
         }
     }
 
-    /// Waits until all that was handed over of it by now is translated.
-    fn caught_up(&self) {
+    /// Waits until all that was handed over of it by now is translated. Before
+    /// translating here, also wait for the worker to park its cache and set it
+    /// aside: a later worker must not resume it across calls made here.
+    fn caught_up(&self, before_here: bool) {
         let mut inner = held(&self.inner);
         let target = inner.handed;
         inner.waiters += 1;
-        while inner.translated < target {
+        while inner.translated < target || (before_here && inner.view_epoch.is_some()) {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
         inner.waiters -= 1;
+        if before_here && let Some(carried) = inner.views.take() {
+            drop(inner);
+            carried.recycle();
+        }
     }
 
     /// Translates `words` here: nothing of it is handed over nor being
@@ -449,6 +474,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(carried) = inner.views.take() {
+            carried.recycle();
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -569,6 +597,11 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order(),
         REPEATS.swap(0, Relaxed) as f64 / frames
+    );
+    let [found, made, restarted, carried, dropped] = list_views::list_views_per_frame(frames);
+    let carry = if list_views::list_views_carry() { "on" } else { "off" };
+    tracing::info!(
+        "translator list views per frame (VICTORY_LIST_VIEWS_CARRY={carry}): {found:.0} found, {made:.0} made, {restarted:.1} restarted, {carried:.1} pieces resumed, {dropped:.1} epoch drops"
     );
     #[cfg(windows)]
     crate::shadow::find_line(frames);
