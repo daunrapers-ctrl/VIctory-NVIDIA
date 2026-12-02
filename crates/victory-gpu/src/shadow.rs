@@ -10069,7 +10069,7 @@ impl Shadow {
                 at = next;
             }
         }
-        let copy = |lo, hi| {
+        let copy = |lo: usize, hi: usize| {
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);
             }

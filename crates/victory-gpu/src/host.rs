@@ -15838,7 +15838,7 @@ impl Batch {
         let spans = &self.spans;
         let span_chunks = dirty.len().div_ceil(chunk);
         let chunks = due.len() + span_chunks;
-        let update = |lo, hi| {
+        let update = |lo: usize, hi: usize| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
