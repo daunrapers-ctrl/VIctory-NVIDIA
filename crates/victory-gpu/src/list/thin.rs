@@ -37,6 +37,8 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
+mod stream_stats;
+
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
@@ -302,6 +304,7 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    stream_stats: Option<Box<stream_stats::Progress>>,
     query_objects: std::collections::HashMap<usize, crate::query::Reference>,
     views: Option<list_views::Carried>,
     /// Shadow epoch at the start of a worker run with carry enabled.
@@ -440,6 +443,18 @@ impl Recording {
     /// A stream is translated (`handed`: one that was handed over).
     fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
         let mut inner = held(&self.inner);
+        if stream_stats::on() {
+            // No other translator for this recording can run before this
+            // hand-off. Moving the Vec keeps its chunks' allocations alive
+            // and lets the title enqueue more words while we count.
+            let kept = std::mem::take(&mut inner.kept);
+            let mut progress = inner.stream_stats.take();
+            drop(inner);
+            stream_stats::flush(stream_stats::observe(&mut progress, &kept, &chunk, closed));
+            inner = held(&self.inner);
+            inner.kept = kept;
+            inner.stream_stats = progress;
+        }
         inner.kept.push(chunk);
         if handed {
             inner.translated += 1;
@@ -605,6 +620,9 @@ pub(crate) fn line(frames: f64) {
     );
     #[cfg(windows)]
     crate::shadow::find_line(frames);
+    if stream_stats::on() {
+        stream_stats::line(frames);
+    }
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
         repeat::line(frames);
@@ -1287,6 +1305,18 @@ const MINE: [(usize, *const ()); 55] = [
     (137, list_reset_x as *const ()),
 ];
 
+/// Word hash shared by the two stream measurements, never a translation key.
+fn mix(h: u64, w: u64) -> u64 {
+    (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn is_draw(op: u64) -> bool {
+    [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH, Plain::DISPATCH_X, Plain::DISPATCH_MESH,
+        Plain::DISPATCH_MESH_X, Plain::EXECUTE_INDIRECT]
+        .into_iter()
+        .any(|p| p as u64 == op)
+}
+
 /// `VICTORY_THIN_REPEAT=1`: counts what of each translated list came one to
 /// three frames before word for word (an upload's block left out): whole
 /// lists, lists of the same calls with other words, single calls, and draws
@@ -1318,20 +1348,9 @@ mod repeat {
     }
     static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
-    fn mix(h: u64, w: u64) -> u64 {
-        (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
-    }
-
     /// Seen in one of the three frames before `now`.
     fn again(m: &mut HashMap<u64, u64>, h: u64, now: u64) -> bool {
         m.insert(h, now).is_some_and(|f| f < now && f + 3 >= now)
-    }
-
-    fn is_draw(op: u64) -> bool {
-        [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH, Plain::DISPATCH_X, Plain::DISPATCH_MESH]
-            .into_iter()
-            .chain([Plain::DISPATCH_MESH_X, Plain::EXECUTE_INDIRECT])
-            .any(|p| p as u64 == op)
     }
 
     /// A list closed after `us` microseconds of translation; `kept` its words.
