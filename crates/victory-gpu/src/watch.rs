@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -560,21 +561,7 @@ impl PageEpochs {
             return Vec::new();
         }
         if last == first + 1 {
-            let l0 = first >> Self::L0_SHIFT;
-            let mid_ptr = self.0[l0].load(Acquire);
-            if mid_ptr.is_null() {
-                return Vec::new();
-            }
-            // SAFETY: non-null and permanently allocated.
-            let mid = unsafe { &*mid_ptr };
-            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
-            if leaf_ptr.is_null() {
-                return Vec::new();
-            }
-            // SAFETY: non-null and permanently allocated.
-            let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w != 0 { vec![(first, w)] } else { Vec::new() };
+            return self.page_write(first).into_iter().collect();
         }
         let mut out = Vec::new();
         let mut page = first;
@@ -608,6 +595,23 @@ impl PageEpochs {
             }
         }
         out
+    }
+
+    fn page_write(&self, page: usize) -> Option<(usize, u64)> {
+        let mid_ptr = self.0.get(page >> Self::L0_SHIFT)?.load(Ordering::Acquire);
+        if mid_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Ordering::Acquire);
+        if leaf_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        let w = leaf[page & (Self::L2_LEN - 1)].load(Ordering::Acquire);
+        (w != 0).then_some((page, w))
     }
 
     fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
@@ -688,11 +692,54 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    if let Ok(j) = JOURNAL.try_write() {
-        return j;
+/// Even between writers; odd from taking the writer lock until its changes
+/// to the journal and the atomic page table are complete. Only enabled with
+/// the experimental readers. Unlike AHEAD_GEN, this covers writes that
+/// change the asking number or page records without changing the coverage.
+static JOURNAL_REV: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn held_refresh_on() -> bool {
+    crate::asked_for!("VICTORY_WATCH_REUSE")
+}
+
+struct JournalWriter {
+    guard: std::sync::RwLockWriteGuard<'static, Journal>,
+    tracked: bool,
+}
+
+impl std::ops::Deref for JournalWriter {
+    type Target = Journal;
+
+    fn deref(&self) -> &Journal {
+        &self.guard
     }
-    waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl std::ops::DerefMut for JournalWriter {
+    fn deref_mut(&mut self) -> &mut Journal {
+        &mut self.guard
+    }
+}
+
+impl Drop for JournalWriter {
+    fn drop(&mut self) {
+        if self.tracked {
+            JOURNAL_REV.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+fn journal_mut() -> JournalWriter {
+    let guard = if let Ok(j) = JOURNAL.try_write() {
+        j
+    } else {
+        waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+    };
+    let tracked = held_refresh_on();
+    if tracked {
+        JOURNAL_REV.fetch_add(1, Ordering::AcqRel);
+    }
+    JournalWriter { guard, tracked }
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
@@ -2382,6 +2429,132 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
         }
     })
+}
+
+/// A front refresh borrows the submission's existing coverage. We do not
+/// extend that coverage or change what gets asked of the kernel. A watched
+/// single-page buffer that lies inside it can read the mirrored page stamp
+/// without taking the journal lock or allocating the usual one-entry Vec.
+pub(crate) struct HeldRefresh<'a> {
+    ranges: &'a [(usize, usize)],
+    asked: u64,
+    journal_rev: u64,
+    mapping_rev: u64,
+    topology_rev: u64,
+}
+
+fn held_page(ranges: &[(usize, usize)], start: usize, end: usize) -> Option<usize> {
+    let first = start / PAGE;
+    let last = end.div_ceil(PAGE);
+    (start < end && last == first + 1 && last <= PageEpochs::MAX_PAGES && ahead_contains(ranges, first, last))
+        .then_some(first)
+}
+
+#[test]
+fn held_watch_rejects_uncovered_empty_and_multi_page_spans() {
+    let ranges = [(2, 4), (7, 9)];
+    assert_eq!(held_page(&ranges, 2 * PAGE + 17, 3 * PAGE), Some(2));
+    assert_eq!(held_page(&ranges, 8 * PAGE, 9 * PAGE), Some(8));
+    assert_eq!(held_page(&ranges, 4 * PAGE, 4 * PAGE + 1), None);
+    assert_eq!(held_page(&ranges, 2 * PAGE, 2 * PAGE), None);
+    assert_eq!(held_page(&ranges, 3 * PAGE - 1, 3 * PAGE + 1), None);
+    assert_eq!(held_page(&ranges, usize::MAX - 1, usize::MAX), None);
+}
+
+pub(crate) fn held_refresh(ranges: &[(usize, usize)], generation: u64) -> Option<HeldRefresh<'_>> {
+    if !held_refresh_on() || ranges.is_empty() {
+        return None;
+    }
+    let j = journal();
+    let mapping_rev = changes();
+    if !j.kept || !j.sync_epochs || AHEAD_GEN.load(Ordering::Acquire) != generation || !mapping_rev.is_multiple_of(2) {
+        return None;
+    }
+    if crate::shadow::refresh_trace() {
+        HELD_REFRESH[2].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(HeldRefresh {
+        ranges,
+        asked: j.ahead_asked,
+        journal_rev: JOURNAL_REV.load(Ordering::Acquire),
+        mapping_rev,
+        topology_rev: HELD_TOPOLOGY.load(Ordering::Acquire),
+    })
+}
+
+impl HeldRefresh<'_> {
+    fn read_page(&self, start: usize, end: usize) -> Option<Option<(usize, u64)>> {
+        let page = held_page(self.ranges, start, end)?;
+        // Do not skip the lazy-view callback that the ordinary guarded ask
+        // would invoke. Soft views already skip it in writes_with.
+        if (soft().is_none() && LAZY_VIEWS.get().is_some())
+            || changes() != self.mapping_rev
+            || HELD_TOPOLOGY.load(Ordering::Acquire) != self.topology_rev
+            || JOURNAL_REV.load(Ordering::Acquire) != self.journal_rev
+        {
+            return None;
+        }
+        let write = WRITTEN_EPOCHS.page_write(page);
+        // Keep the page-table loads between the version checks. A writer may
+        // add a page stamp or change the asking while keeping the same ranges.
+        std::sync::atomic::fence(Ordering::Acquire);
+        if JOURNAL_REV.load(Ordering::Relaxed) != self.journal_rev
+            || HELD_TOPOLOGY.load(Ordering::Relaxed) != self.topology_rev
+            || changes() != self.mapping_rev
+        {
+            return None;
+        }
+        Some(write)
+    }
+}
+
+pub(crate) enum RefreshPages {
+    One(Option<(usize, u64)>),
+    Many(Vec<(usize, u64)>),
+}
+
+impl RefreshPages {
+    pub(crate) fn as_slice(&self) -> &[(usize, u64)] {
+        match self {
+            Self::One(page) => page.as_slice(),
+            Self::Many(pages) => pages,
+        }
+    }
+}
+
+static HELD_REFRESH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Mapping notifications also invalidate the token if not made inside
+/// `Remapping` (e.g. ordinary title allocations being freed/decommitted).
+static HELD_TOPOLOGY: AtomicU64 = AtomicU64::new(0);
+
+fn invalidate_held_refresh() {
+    if held_refresh_on() {
+        HELD_TOPOLOGY.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn refresh_writes(start: usize, end: usize, held: Option<&HeldRefresh<'_>>) -> Option<(u64, RefreshPages)> {
+    if let Some(held) = held {
+        let page = held.read_page(start, end);
+        if crate::shadow::refresh_trace() {
+            HELD_REFRESH[usize::from(page.is_none())].fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(page) = page {
+            return Some((held.asked, RefreshPages::One(page)));
+        }
+    }
+    writes(start, end, true).map(|(now, pages)| (now, RefreshPages::Many(pages)))
+}
+
+pub(crate) fn held_refresh_line(frames: f64) {
+    let [hit, miss, batches] = HELD_REFRESH.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if batches != 0 {
+        tracing::info!(
+            "kept write-watch per frame (VICTORY_WATCH_REUSE=1): {:.1} batches qualified, {:.0} single-page answers reused, {:.0} fell back",
+            batches as f64 / frames, hit as f64 / frames, miss as f64 / frames,
+        );
+    }
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
@@ -5645,6 +5818,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    invalidate_held_refresh();
     // The bytes at the address change: the card's are not the title's now.
     crate::gpu_owned::ensure_cpu_accessible(at, len);
     res_invalidate(at, len);
@@ -5672,6 +5846,7 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    invalidate_held_refresh();
     // The mapping goes: what the card held there is not to be written back,
     // and its protection is not ours to change again.
     crate::gpu_owned::drop_range(at, len);
@@ -5707,6 +5882,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    invalidate_held_refresh();
     if crate::gpu_owned::has_any() {
         let freed = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
         crate::gpu_owned::drop_range(at, freed);

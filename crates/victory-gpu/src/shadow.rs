@@ -9461,13 +9461,17 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        let n = self.update_ranges(address, len);
+        self.update_with_held_watch(address, len, None)
+    }
+
+    pub(crate) fn update_with_held_watch(&self, address: usize, len: usize, held: Option<&crate::watch::HeldRefresh<'_>>) -> usize {
+        let n = self.update_ranges(address, len, held);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
     }
 
-    fn update_ranges(&self, address: usize, len: usize) -> usize {
+    fn update_ranges(&self, address: usize, len: usize, held: Option<&crate::watch::HeldRefresh<'_>>) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -9523,7 +9527,7 @@ impl Shadow {
                 };
             }
         }
-        self.update_free(from, to)
+        self.update_free_with_held_watch(from, to, held)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -9739,10 +9743,17 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        self.update_free_with_held_watch(from, to, None)
+    }
+
+    fn update_free_with_held_watch(&self, from: usize, to: usize, held: Option<&crate::watch::HeldRefresh<'_>>) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         let mut sample = refresh_sample();
         if prev != NOT_WATCHED {
-            let written = crate::watch::writes(from, to, true);
+            // Guarded physical views (as well as the gaps around GPU writes)
+            // still go through the ordinary watch, not through this token.
+            let held = if prev == 1 { held } else { None };
+            let written = crate::watch::refresh_writes(from, to, held);
             refresh_phase(0, &mut sample);
             if let Some((now, written)) = written {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -9750,7 +9761,7 @@ impl Shadow {
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, written.as_slice());
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {

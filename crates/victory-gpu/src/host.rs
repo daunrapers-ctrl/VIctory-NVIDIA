@@ -14904,6 +14904,7 @@ fn refresh_split_line(frames: f64) {
     FRONT_WORK.line("front", frames);
     crate::shadow::NESTED_REFRESH_WORK.line("nested buffer copies", frames);
     crate::shadow::refresh_sample_line();
+    crate::watch::held_refresh_line(frames);
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -15628,9 +15629,13 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        Self::update_with_held_watch(shadow, from, to, None);
+    }
+
+    fn update_with_held_watch(shadow: &crate::shadow::Shadow, from: usize, to: usize, held: Option<&crate::watch::HeldRefresh<'_>>) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
-        let copied = shadow.update(from, to - from);
+        let copied = shadow.update_with_held_watch(from, to - from, held);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -15834,6 +15839,12 @@ impl Batch {
         FLUSHES[3].fetch_add(self.front_dirty.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         let chunk = crate::shadow::wide_chunk();
+        let held = if kept && !self.front_dirty.is_empty() && crate::watch::held_refresh_on() {
+            self.ensure_ahead_snap();
+            crate::watch::held_refresh(&self.ahead_snap, self.ahead_gen)
+        } else {
+            None
+        };
         let dirty = &self.front_dirty;
         let spans = &self.spans;
         let span_chunks = dirty.len().div_ceil(chunk);
@@ -15848,7 +15859,7 @@ impl Batch {
                 let start = ci * chunk;
                 let end = (start + chunk).min(dirty.len());
                 for &(idx, from, to) in &dirty[start..end] {
-                    Self::update(&spans[idx].0, from, to);
+                    Self::update_with_held_watch(&spans[idx].0, from, to, held.as_ref());
                 }
             }
         };
